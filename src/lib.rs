@@ -4,7 +4,8 @@
 //!
 //! Instead of sending JSON payloads, agents broadcast rows of the graph Laplacian.
 //! Eigenvalues encode global state; eigenvectors encode individual roles.
-//! Consensus is reached when the spectral gap (λ₂) exceeds a threshold.
+//! Once an agent knows every row, it checks that λ₂ reaches a threshold. That
+//! measures how well the network is connected, not agreement on a value.
 
 pub mod consensus;
 pub mod gossip;
@@ -17,3 +18,7 @@ pub use gossip::GossipProtocol;
 pub use laplacian::LaplacianMatrix;
 pub use message::ConservationMessage;
 pub use violation::ViolationDetector;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

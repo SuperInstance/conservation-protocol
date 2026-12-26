@@ -18,7 +18,7 @@ fn main() {
     println!("Algebraic connectivity (λ₂): {:.4}", lambda2);
 
     // Gossip protocol
-    let mut proto = GossipProtocol::new("agent-0", 0, 3, adjacency, 0.5);
+    let mut proto = GossipProtocol::new("agent-0", 0, 3, adjacency, 0.5).unwrap();
     let msgs = proto.broadcast();
     println!("Broadcast {} messages", msgs.len());
 

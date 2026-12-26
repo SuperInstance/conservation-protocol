@@ -10,7 +10,7 @@ pub enum ConsensusState {
     Awaiting,
     /// Gossip is progressing; spectral gap is increasing.
     Converging,
-    /// Spectral gap exceeds the threshold — consensus reached.
+    /// λ₂ is above zero and reaches the threshold.
     Reached,
     /// Consensus lost (spectral gap dropped below threshold after being reached).
     Lost,
@@ -59,7 +59,7 @@ impl ConsensusTracker {
         self.current_gap = spectral_gap;
         self.rounds_in_state += 1;
 
-        let new_state = if spectral_gap >= self.threshold {
+        let new_state = if spectral_gap > 0.0 && spectral_gap >= self.threshold {
             ConsensusState::Reached
         } else if spectral_gap > 0.0 {
             if self.state == ConsensusState::Reached {
@@ -110,7 +110,7 @@ impl ConsensusTracker {
 
     /// Check if the gap is monotonically increasing over last `n` rounds.
     pub fn is_monotonically_increasing(&self, n: usize) -> bool {
-        if self.history.len() < n + 1 {
+        if n >= self.history.len() {
             return false;
         }
         let tail = &self.history[self.history.len() - n - 1..];

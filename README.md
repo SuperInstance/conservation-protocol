@@ -12,7 +12,7 @@ The graph Laplacian matrix L has a deep spectral property: its second-smallest e
 
 If each agent knows its own row of L (its local connections), and agents gossip rows to each other, every agent eventually reconstructs the full Laplacian. Once they have it, they compute λ₂. If λ₂ exceeds a threshold, the network has reached structural consensus — not about *what* to agree on, but about *whether the network itself is cohesive enough to trust*.
 
-This is conservation in the physics sense: the Laplacian's row sums are always zero (every connection is bidirectional), and the total "energy" γ + η is conserved. Violations of conservation (γ + η ≠ C) indicate corrupted or adversarial messages.
+The Laplacian's row sums are always zero and every connection is bidirectional. Separately, `ViolationDetector` checks that two numbers you supply, γ and η, add up to a constant C.
 
 ## How It Works
 
@@ -20,46 +20,43 @@ This is conservation in the physics sense: the Laplacian's row sums are always z
 
 Each `ConservationMessage` carries one agent's sparse Laplacian row in CSR format:
 
-```
+```text
 Agent 1 (connected to agents 0 and 2):
   laplacian_row = [SparseEntry(0, -1.0), SparseEntry(1, 2.0), SparseEntry(2, -1.0)]
 ```
 
 The diagonal entry is the degree (number of connections). Off-diagonal entries are -1 for each neighbor. Row sums are always zero.
 
-Messages include an FNV-1a-style signature over `(sender_id, timestamp)` for integrity — not cryptographic, but sufficient for detecting accidental corruption in deterministic simulations.
+The `signature` field is an unkeyed FNV-1a checksum of sender, row and timestamp. It catches accidental damage. It does not authenticate anyone.
 
 ### Laplacian Matrix
 
 The `LaplacianMatrix` stores rows in sparse CSR format. It provides:
 - `from_adjacency()` — build from an adjacency list
 - `multiply()` — sparse matrix-vector product
-- `power_iteration()` — largest eigenvalue via repeated L·v
-- `algebraic_connectivity()` — λ₂ via Jacobi eigenvalue decomposition (n ≤ 8) or steepest-descent Rayleigh quotient minimization (n > 8)
-
-The Jacobi path for small matrices is exact (to floating-point tolerance) — important because agent networks in production are typically small (3–8 nodes). The iterative path for larger networks uses steepest descent on the Rayleigh quotient, deflating against the ones vector to avoid convergence to λ₁ = 0.
+- `eigenvalues()`, `power_iteration()` and `algebraic_connectivity()` (λ₂) — all by the cyclic Jacobi method, for symmetric matrices of up to 512 nodes
 
 ### Gossip Protocol
 
 `GossipProtocol` manages the local agent state:
 
 1. **Initialize**: Agent constructs its own Laplacian row from the adjacency list
-2. **Broadcast**: Send your row to all neighbors
+2. **Broadcast**: Send every row you know to all neighbors, so rows are passed on
 3. **Receive**: Merge incoming rows into the local Laplacian
-4. **Check**: Compute spectral gap, update consensus state
+4. **Check**: Once every row is known, compute λ₂ and update the state. Until then there is no λ₂
 5. **Repeat** until converged or max rounds hit
 
-The `gossip_round()` method encapsulates broadcast + receive + check in one synchronous step.
+The `gossip_round()` method does receive and check in one step; call `broadcast()` for what to send. A path of n agents needs n − 2 rounds before the ends know every row.
 
 ### Consensus State Machine
 
-```
+```text
 Awaiting → Converging → Reached → Lost
    ↑          ↑                     │
    └──────────┴─────────────────────┘
 ```
 
-- **Awaiting**: λ₂ = 0, not enough data yet
+- **Awaiting**: the network is not fully known, or λ₂ = 0
 - **Converging**: λ₂ > 0 but below threshold
 - **Reached**: λ₂ ≥ threshold
 - **Lost**: λ₂ dropped after reaching threshold (agent left or data corrupted)
@@ -71,36 +68,37 @@ The tracker maintains a full history of spectral gap values, enabling monotonici
 The `ViolationDetector` checks two invariants:
 
 1. **Conservation**: γ + η must equal C within tolerance. Violations are corrected by proportional adjustment (harmonic correction — distribute the deviation across γ and η proportional to their magnitudes).
-2. **Positive semidefiniteness**: A proper Laplacian has no negative eigenvalues. Negative diagonal entries signal structural corruption. Corrections propagate by adjusting diagonal entries uniformly.
+2. **Positive semidefiniteness**: A proper Laplacian has no negative eigenvalues; the detector computes them.
 
 ## Code
 
 ```rust
-use conservation_protocol::{GossipProtocol, ConsensusState};
+use conservation_protocol::GossipProtocol;
 
 // 3-agent line: 0 — 1 — 2
 let adjacency = vec![vec![1], vec![0, 2], vec![1]];
-let mut agent0 = GossipProtocol::new("agent-0", 0, 3, adjacency.clone(), 0.5);
+let mut nodes: Vec<_> = (0..3)
+    .map(|i| GossipProtocol::new(format!("agent-{i}"), i, 3, adjacency.clone(), 0.5).unwrap())
+    .collect();
 
-// Broadcast row, receive from neighbors
-agent0.broadcast();
-
-// After receiving all rows, check convergence
-let gap = agent0.current_spectral_gap();
-println!("Spectral gap: {:.3}", gap);  // e.g., 1.0 for the line graph
-println!("State: {:?}", agent0.consensus_state());
+let sent: Vec<_> = nodes.iter_mut().map(|n| n.broadcast()).collect();
+let middle = nodes[1].gossip_round(|i| sent[i].clone()).unwrap();
+assert!(middle.converged);
+println!("Spectral gap: {:.3}", middle.spectral_gap.unwrap()); // 1.000
 ```
 
 ```rust
-use conservation_protocol::{ViolationDetector, LaplacianMatrix};
+use conservation_protocol::{LaplacianMatrix, ViolationDetector};
 
+let laplacian = LaplacianMatrix::from_adjacency(&[vec![1], vec![0]]);
 let mut detector = ViolationDetector::new(10.0, 0.01);
 
 // Check γ + η = C
-let report = detector.full_check(6.0, 4.0, &laplacian, vec!["agent-0".into()], 100);
-if report.has_violations() {
-    println!("Corrected: γ={}, η={}", report.corrected_gamma, report.corrected_eta);
-}
+let report = detector
+    .full_check(6.0, 3.0, &laplacian, vec!["agent-0".into()], 100)
+    .unwrap();
+assert!(report.has_violations());
+println!("Corrected: γ={}, η={}", report.corrected_gamma, report.corrected_eta);
 ```
 
 ## Module Map
@@ -117,17 +115,16 @@ if report.has_violations() {
 
 **Why Laplacian rows and not eigenvectors?** A Laplacian row is a *local* computation — each agent only needs to know its neighbors. Eigenvectors are *global* and require the full matrix. By gossiping rows, agents progressively reconstruct the global structure without any single agent ever needing the full picture at once.
 
-**Why Jacobi for small matrices?** The Jacobi eigenvalue algorithm is O(n³) per sweep but converges in ~10 sweeps for Laplacians (which are already nearly diagonal-dominant). For n ≤ 8, this is faster and more accurate than iterative methods. The cross-over at n = 8 is empirical — below that, Jacobi's exactness wins; above it, steepest descent scales better.
+**Why Jacobi?** It is short, accurate and returns every eigenvalue. It costs O(n³), so networks are limited to 512 nodes.
 
-**Why no external math libraries?** `nalgebra` and `ndarray` are excellent but bring in hundreds of dependencies for what amounts to a 50-line sparse matvec, a 40-line Jacobi sweep, and a 30-line Rayleigh quotient iteration. For agent networks with typically < 100 nodes, the hand-rolled code is both faster to compile and easier to audit.
+**Why no external math libraries?** `nalgebra` and `ndarray` are excellent but bring in hundreds of dependencies for what amounts to a 50-line sparse matvec, a 40-line Jacobi sweep, and nothing else. For small agent networks the hand-rolled code is quick to compile and easy to read.
 
-**Why FNV-1a signatures instead of HMAC?** This crate is designed for deterministic simulations and testing, not adversarial network environments. If you need cryptographic integrity, wrap `ConservationMessage` in your own authenticated channel. The signature scheme is pluggable — the `verify_signature()` method is a one-liner to replace.
+**Why an FNV-1a checksum instead of HMAC?** This crate is designed for deterministic simulations and testing on a trusted network. If you need authentication, wrap `ConservationMessage` in your own authenticated channel.
 
 **Why the `Awaiting → Converging → Reached → Lost` state machine?** Binary consensus (reached / not reached) loses the trajectory information. The four states capture the *path* to consensus: you can monitor convergence rate, detect stalls, and react to topology changes (agents joining/leaving cause `Lost`). The `rounds_in_state` counter lets you set timeouts per phase.
 
 ## Stats
 
-- 61 tests, all passing
 - Pure Rust, zero unsafe
 - No external math libraries
 - Dependencies: `serde`, `serde_json`, `thiserror`

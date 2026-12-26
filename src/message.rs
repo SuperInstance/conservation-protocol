@@ -16,6 +16,8 @@ pub enum MessageError {
     SignatureVerificationFailed,
     #[error("timestamp is zero")]
     ZeroTimestamp,
+    #[error("invalid row: {0}")]
+    InvalidRow(String),
 }
 
 /// A sparse row entry in CSR-like format: (column_index, value).
@@ -34,7 +36,8 @@ pub struct ConservationMessage {
     pub laplacian_row: Vec<SparseEntry>,
     /// Monotonic timestamp (epoch millis or logical clock).
     pub timestamp: u64,
-    /// Simple signature: HMAC-like hash of sender_id + timestamp (hex string).
+    /// An unkeyed checksum of the other fields. It catches accidental damage
+    /// only: anyone can compute it, so it does not say who sent the message.
     pub signature: String,
 }
 
@@ -46,7 +49,7 @@ impl ConservationMessage {
         timestamp: u64,
     ) -> Self {
         let sender_id = sender_id.into();
-        let signature = Self::compute_signature(&sender_id, timestamp);
+        let signature = Self::compute_signature(&sender_id, &laplacian_row, timestamp);
         Self {
             sender_id,
             laplacian_row,
@@ -55,11 +58,12 @@ impl ConservationMessage {
         }
     }
 
-    /// Compute a simple hash-based signature.
-    /// This is a deterministic "signing" scheme (no cryptographic secrets for this crate).
-    pub fn compute_signature(sender_id: &str, timestamp: u64) -> String {
-        // Simple FNV-1a–style hash from the combined input.
-        let data = format!("{sender_id}:{timestamp}");
+    /// The checksum (FNV-1a) of the sender, row and timestamp.
+    pub fn compute_signature(sender_id: &str, row: &[SparseEntry], timestamp: u64) -> String {
+        let mut data = format!("{}:{sender_id}:{timestamp}", sender_id.len());
+        for e in row {
+            data.push_str(&format!(":{},{:x}", e.col, e.value.to_bits()));
+        }
         let mut hash: u64 = 14_695_981_039_346_656_037;
         for byte in data.bytes() {
             hash ^= byte as u64;
@@ -70,7 +74,8 @@ impl ConservationMessage {
 
     /// Verify this message's signature.
     pub fn verify_signature(&self) -> bool {
-        Self::compute_signature(&self.sender_id, self.timestamp) == self.signature
+        Self::compute_signature(&self.sender_id, &self.laplacian_row, self.timestamp)
+            == self.signature
     }
 
     /// Validate the message has proper content.
@@ -84,9 +89,8 @@ impl ConservationMessage {
         if !self.verify_signature() {
             return Err(MessageError::SignatureVerificationFailed);
         }
-        // Check row entries are sorted by column and non-negative columns.
-        for _entry in &self.laplacian_row {
-            // Column indices are usize so always >= 0.
+        if self.laplacian_row.iter().any(|e| !e.value.is_finite()) {
+            return Err(MessageError::InvalidRow("value is not finite".into()));
         }
         // Verify entries are sorted by column index (CSR convention).
         for pair in self.laplacian_row.windows(2) {
@@ -101,6 +105,10 @@ impl ConservationMessage {
 
     /// Serialize to JSON bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, MessageError> {
+        // JSON has no NaN or infinity: such a message would not load again.
+        if self.laplacian_row.iter().any(|e| !e.value.is_finite()) {
+            return Err(MessageError::InvalidRow("value is not finite".into()));
+        }
         serde_json::to_vec(self).map_err(|e| MessageError::SerializationFailed(e.to_string()))
     }
 
@@ -115,24 +123,28 @@ impl ConservationMessage {
         sender_index: usize,
         adjacency: &[Vec<usize>],
         timestamp: u64,
-    ) -> Self {
-        let n = adjacency.len();
-        let mut row = vec![0.0f64; n];
-        let degree = adjacency[sender_index].len() as f64;
-        for &neighbor in &adjacency[sender_index] {
-            row[neighbor] = -1.0;
-        }
-        row[sender_index] = degree;
-
-        let mut entries: Vec<SparseEntry> = row
+    ) -> Result<Self, MessageError> {
+        let bad = |why: &str| MessageError::InvalidRow(why.into());
+        let neighbors = adjacency
+            .get(sender_index)
+            .ok_or_else(|| bad("sender index outside the network"))?;
+        let mut entries: Vec<SparseEntry> = neighbors
             .iter()
-            .enumerate()
-            .filter(|(_, &v)| v != 0.0)
-            .map(|(col, &value)| SparseEntry { col, value })
+            .map(|&col| SparseEntry { col, value: -1.0 })
             .collect();
+        if !neighbors.is_empty() {
+            entries.push(SparseEntry {
+                col: sender_index,
+                value: neighbors.len() as f64,
+            });
+        }
         entries.sort_by_key(|e| e.col);
-
-        Self::new(sender_id, entries, timestamp)
+        if entries.iter().any(|e| e.col >= adjacency.len())
+            || entries.windows(2).any(|w| w[0].col == w[1].col)
+        {
+            return Err(bad("neighbor repeated, outside the network or the sender"));
+        }
+        Ok(Self::new(sender_id, entries, timestamp))
     }
 
     /// Convert sparse row to dense vector of given length.
@@ -172,15 +184,15 @@ mod tests {
 
     #[test]
     fn test_signature_deterministic() {
-        let sig1 = ConservationMessage::compute_signature("agent-1", 1000);
-        let sig2 = ConservationMessage::compute_signature("agent-1", 1000);
+        let sig1 = ConservationMessage::compute_signature("agent-1", &[], 1000);
+        let sig2 = ConservationMessage::compute_signature("agent-1", &[], 1000);
         assert_eq!(sig1, sig2);
     }
 
     #[test]
     fn test_signature_differs_for_different_inputs() {
-        let sig1 = ConservationMessage::compute_signature("agent-1", 1000);
-        let sig2 = ConservationMessage::compute_signature("agent-2", 1000);
+        let sig1 = ConservationMessage::compute_signature("agent-1", &[], 1000);
+        let sig2 = ConservationMessage::compute_signature("agent-2", &[], 1000);
         assert_ne!(sig1, sig2);
     }
 
@@ -309,7 +321,7 @@ mod tests {
     fn test_from_adjacency() {
         // 3-node line: 0 -- 1 -- 2
         let adjacency = vec![vec![1], vec![0, 2], vec![1]];
-        let msg = ConservationMessage::from_adjacency("agent-1", 1, &adjacency, 1000);
+        let msg = ConservationMessage::from_adjacency("agent-1", 1, &adjacency, 1000).unwrap();
         let dense = msg.to_dense(3);
         assert_eq!(dense, vec![-1.0, 2.0, -1.0]);
     }
@@ -318,7 +330,7 @@ mod tests {
     fn test_sparse_entry_serde_roundtrip() {
         let entry = SparseEntry {
             col: 5,
-            value: -3.14,
+            value: -2.5,
         };
         let json = serde_json::to_string(&entry).unwrap();
         let back: SparseEntry = serde_json::from_str(&json).unwrap();
