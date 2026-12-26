@@ -40,7 +40,11 @@ pub struct ConservationMessage {
 
 impl ConservationMessage {
     /// Create a new message, computing a simple deterministic signature.
-    pub fn new(sender_id: impl Into<String>, laplacian_row: Vec<SparseEntry>, timestamp: u64) -> Self {
+    pub fn new(
+        sender_id: impl Into<String>,
+        laplacian_row: Vec<SparseEntry>,
+        timestamp: u64,
+    ) -> Self {
         let sender_id = sender_id.into();
         let signature = Self::compute_signature(&sender_id, timestamp);
         Self {
@@ -97,14 +101,12 @@ impl ConservationMessage {
 
     /// Serialize to JSON bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, MessageError> {
-        serde_json::to_vec(self)
-            .map_err(|e| MessageError::SerializationFailed(e.to_string()))
+        serde_json::to_vec(self).map_err(|e| MessageError::SerializationFailed(e.to_string()))
     }
 
     /// Deserialize from JSON bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, MessageError> {
-        serde_json::from_slice(data)
-            .map_err(|e| MessageError::DeserializationFailed(e.to_string()))
+        serde_json::from_slice(data).map_err(|e| MessageError::DeserializationFailed(e.to_string()))
     }
 
     /// Create a Laplacian row from adjacency list and sender index.
@@ -153,7 +155,13 @@ mod tests {
     fn test_message_new() {
         let msg = ConservationMessage::new(
             "agent-1",
-            vec![SparseEntry { col: 0, value: 2.0 }, SparseEntry { col: 1, value: -1.0 }],
+            vec![
+                SparseEntry { col: 0, value: 2.0 },
+                SparseEntry {
+                    col: 1,
+                    value: -1.0,
+                },
+            ],
             1000,
         );
         assert_eq!(msg.sender_id, "agent-1");
@@ -193,7 +201,13 @@ mod tests {
     fn test_validate_good_message() {
         let msg = ConservationMessage::new(
             "agent-1",
-            vec![SparseEntry { col: 0, value: 2.0 }, SparseEntry { col: 2, value: -1.0 }],
+            vec![
+                SparseEntry { col: 0, value: 2.0 },
+                SparseEntry {
+                    col: 2,
+                    value: -1.0,
+                },
+            ],
             1000,
         );
         assert!(msg.validate().is_ok());
@@ -203,7 +217,10 @@ mod tests {
     fn test_validate_empty_sender() {
         let mut msg = ConservationMessage::new("", vec![], 1000);
         msg.sender_id = "".into();
-        assert!(matches!(msg.validate(), Err(MessageError::InvalidSenderId(_))));
+        assert!(matches!(
+            msg.validate(),
+            Err(MessageError::InvalidSenderId(_))
+        ));
     }
 
     #[test]
@@ -217,22 +234,44 @@ mod tests {
     fn test_validate_unsorted_entries() {
         let mut msg = ConservationMessage::new(
             "agent-1",
-            vec![SparseEntry { col: 2, value: -1.0 }, SparseEntry { col: 0, value: 2.0 }],
+            vec![
+                SparseEntry {
+                    col: 2,
+                    value: -1.0,
+                },
+                SparseEntry { col: 0, value: 2.0 },
+            ],
             1000,
         );
         // Force unsorted entries by direct construction bypassing validation.
         msg.laplacian_row = vec![
-            SparseEntry { col: 2, value: -1.0 },
+            SparseEntry {
+                col: 2,
+                value: -1.0,
+            },
             SparseEntry { col: 0, value: 2.0 },
         ];
-        assert!(matches!(msg.validate(), Err(MessageError::SerializationFailed(_))));
+        assert!(matches!(
+            msg.validate(),
+            Err(MessageError::SerializationFailed(_))
+        ));
     }
 
     #[test]
     fn test_serialize_deserialize_roundtrip() {
         let msg = ConservationMessage::new(
             "agent-42",
-            vec![SparseEntry { col: 0, value: 3.0 }, SparseEntry { col: 1, value: -1.0 }, SparseEntry { col: 2, value: -1.0 }],
+            vec![
+                SparseEntry { col: 0, value: 3.0 },
+                SparseEntry {
+                    col: 1,
+                    value: -1.0,
+                },
+                SparseEntry {
+                    col: 2,
+                    value: -1.0,
+                },
+            ],
             9999,
         );
         let bytes = msg.to_bytes().unwrap();
@@ -243,14 +282,23 @@ mod tests {
     #[test]
     fn test_deserialize_garbage() {
         let result = ConservationMessage::from_bytes(b"not json");
-        assert!(matches!(result, Err(MessageError::DeserializationFailed(_))));
+        assert!(matches!(
+            result,
+            Err(MessageError::DeserializationFailed(_))
+        ));
     }
 
     #[test]
     fn test_to_dense() {
         let msg = ConservationMessage::new(
             "agent-1",
-            vec![SparseEntry { col: 0, value: 2.0 }, SparseEntry { col: 3, value: -1.0 }],
+            vec![
+                SparseEntry { col: 0, value: 2.0 },
+                SparseEntry {
+                    col: 3,
+                    value: -1.0,
+                },
+            ],
             1000,
         );
         let dense = msg.to_dense(5);
@@ -268,7 +316,10 @@ mod tests {
 
     #[test]
     fn test_sparse_entry_serde_roundtrip() {
-        let entry = SparseEntry { col: 5, value: -3.14 };
+        let entry = SparseEntry {
+            col: 5,
+            value: -3.14,
+        };
         let json = serde_json::to_string(&entry).unwrap();
         let back: SparseEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(back, entry);

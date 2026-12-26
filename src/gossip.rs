@@ -65,11 +65,17 @@ impl GossipProtocol {
             let mut entries = Vec::new();
             if let Some(neighbors) = adjacency.get(agent_index) {
                 for &j in neighbors {
-                    entries.push(crate::message::SparseEntry { col: j, value: -1.0 });
+                    entries.push(crate::message::SparseEntry {
+                        col: j,
+                        value: -1.0,
+                    });
                 }
             }
             if degree > 0.0 {
-                entries.push(crate::message::SparseEntry { col: agent_index, value: degree });
+                entries.push(crate::message::SparseEntry {
+                    col: agent_index,
+                    value: degree,
+                });
             }
             entries.sort_by_key(|e| e.col);
             laplacian.rows[agent_index] = entries;
@@ -110,13 +116,20 @@ impl GossipProtocol {
     /// Broadcast our row to all neighbors.
     pub fn broadcast(&mut self) -> Vec<ConservationMessage> {
         self.clock += 1;
-        let row = self.laplacian.rows.get(self.agent_index).cloned().unwrap_or_default();
-        let msg = ConservationMessage::new(
-            self.agent_index.to_string(),
-            row,
-            self.clock,
-        );
-        let messages = vec![msg.clone(); self.adjacency.get(self.agent_index).map(|a| a.len()).unwrap_or(0)];
+        let row = self
+            .laplacian
+            .rows
+            .get(self.agent_index)
+            .cloned()
+            .unwrap_or_default();
+        let msg = ConservationMessage::new(self.agent_index.to_string(), row, self.clock);
+        let messages = vec![
+            msg.clone();
+            self.adjacency
+                .get(self.agent_index)
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ];
         self.outgoing.push(msg);
         // Return one message per neighbor (they're all the same).
         messages
@@ -242,7 +255,10 @@ mod tests {
         let msg = ConservationMessage::new(
             "1",
             vec![
-                SparseEntry { col: 0, value: -1.0 },
+                SparseEntry {
+                    col: 0,
+                    value: -1.0,
+                },
                 SparseEntry { col: 1, value: 1.0 },
             ],
             1,
@@ -273,7 +289,10 @@ mod tests {
         let msg = ConservationMessage::new(
             "1",
             vec![
-                SparseEntry { col: 0, value: -1.0 },
+                SparseEntry {
+                    col: 0,
+                    value: -1.0,
+                },
                 SparseEntry { col: 1, value: 1.0 },
             ],
             1,
@@ -292,17 +311,29 @@ mod tests {
         let msg1 = ConservationMessage::new(
             "1",
             vec![
-                SparseEntry { col: 0, value: -1.0 },
+                SparseEntry {
+                    col: 0,
+                    value: -1.0,
+                },
                 SparseEntry { col: 1, value: 2.0 },
-                SparseEntry { col: 2, value: -1.0 },
+                SparseEntry {
+                    col: 2,
+                    value: -1.0,
+                },
             ],
             1,
         );
         let msg2 = ConservationMessage::new(
             "2",
             vec![
-                SparseEntry { col: 0, value: -1.0 },
-                SparseEntry { col: 1, value: -1.0 },
+                SparseEntry {
+                    col: 0,
+                    value: -1.0,
+                },
+                SparseEntry {
+                    col: 1,
+                    value: -1.0,
+                },
                 SparseEntry { col: 2, value: 2.0 },
             ],
             1,
@@ -313,13 +344,19 @@ mod tests {
         // Compute spectral gap directly from the laplacian.
         let gap = proto.laplacian().spectral_gap(200, 1e-10).unwrap();
         // For K3, λ₂ = 3.0, which should exceed threshold 0.1.
-        assert!(gap > 0.1, "spectral gap should be positive for complete graph, got {gap}");
+        assert!(
+            gap > 0.1,
+            "spectral gap should be positive for complete graph, got {gap}"
+        );
     }
 
     #[test]
     fn test_consensus_state_initially_awaiting() {
         let adjacency = vec![vec![1], vec![0]];
         let proto = GossipProtocol::new("agent-0", 0, 2, adjacency, 0.5);
-        assert_eq!(*proto.consensus_state(), crate::consensus::ConsensusState::Awaiting);
+        assert_eq!(
+            *proto.consensus_state(),
+            crate::consensus::ConsensusState::Awaiting
+        );
     }
 }

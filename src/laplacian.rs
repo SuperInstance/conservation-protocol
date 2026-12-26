@@ -109,9 +109,7 @@ impl LaplacianMatrix {
         if self.n == 0 {
             return Err(LaplacianError::EmptyMatrix);
         }
-        let mut v: Vec<f64> = (0..self.n)
-            .map(|i| (i as f64 + 1.0) % 7.0 + 1.0)
-            .collect();
+        let mut v: Vec<f64> = (0..self.n).map(|i| (i as f64 + 1.0) % 7.0 + 1.0).collect();
         normalize(&mut v);
 
         for _ in 0..max_iterations {
@@ -314,7 +312,11 @@ impl LaplacianMatrix {
     }
 
     /// Compute the spectral gap: λ₂ (algebraic connectivity).
-    pub fn spectral_gap(&self, max_iterations: usize, tolerance: f64) -> Result<f64, LaplacianError> {
+    pub fn spectral_gap(
+        &self,
+        max_iterations: usize,
+        tolerance: f64,
+    ) -> Result<f64, LaplacianError> {
         self.algebraic_connectivity(max_iterations, tolerance)
     }
 
@@ -324,7 +326,11 @@ impl LaplacianMatrix {
     }
 
     /// Set a row from sparse entries.
-    pub fn set_row(&mut self, row_idx: usize, entries: Vec<SparseEntry>) -> Result<(), LaplacianError> {
+    pub fn set_row(
+        &mut self,
+        row_idx: usize,
+        entries: Vec<SparseEntry>,
+    ) -> Result<(), LaplacianError> {
         if row_idx >= self.n {
             return Err(LaplacianError::IndexOutOfBounds {
                 index: row_idx,
@@ -341,12 +347,13 @@ impl LaplacianMatrix {
         sender_id: &str,
         entries: Vec<SparseEntry>,
     ) -> Result<bool, LaplacianError> {
-        let row_idx: usize = sender_id
-            .parse::<usize>()
-            .map_err(|_| LaplacianError::DimensionMismatch {
-                expected: self.n,
-                got: 0,
-            })?;
+        let row_idx: usize =
+            sender_id
+                .parse::<usize>()
+                .map_err(|_| LaplacianError::DimensionMismatch {
+                    expected: self.n,
+                    got: 0,
+                })?;
         if row_idx >= self.n {
             return Err(LaplacianError::IndexOutOfBounds {
                 index: row_idx,
@@ -442,7 +449,10 @@ mod tests {
     fn test_multiply_dimension_mismatch() {
         let lap = LaplacianMatrix::zeros(3);
         let result = lap.multiply(&[1.0, 2.0]);
-        assert!(matches!(result, Err(LaplacianError::DimensionMismatch { .. })));
+        assert!(matches!(
+            result,
+            Err(LaplacianError::DimensionMismatch { .. })
+        ));
     }
 
     #[test]
@@ -470,12 +480,7 @@ mod tests {
 
     #[test]
     fn test_spectral_gap_complete_graph() {
-        let adjacency = vec![
-            vec![1, 2, 3],
-            vec![0, 2, 3],
-            vec![0, 1, 3],
-            vec![0, 1, 2],
-        ];
+        let adjacency = vec![vec![1, 2, 3], vec![0, 2, 3], vec![0, 1, 3], vec![0, 1, 2]];
         let lap = LaplacianMatrix::from_adjacency(&adjacency);
         let gap = lap.spectral_gap(500, 1e-12).unwrap();
         assert!(
@@ -503,15 +508,9 @@ mod tests {
     fn test_is_complete() {
         let mut lap = LaplacianMatrix::zeros(2);
         assert!(!lap.is_complete());
-        lap.rows[0] = vec![SparseEntry {
-            col: 0,
-            value: 1.0,
-        }];
+        lap.rows[0] = vec![SparseEntry { col: 0, value: 1.0 }];
         assert!(!lap.is_complete());
-        lap.rows[1] = vec![SparseEntry {
-            col: 1,
-            value: 1.0,
-        }];
+        lap.rows[1] = vec![SparseEntry { col: 1, value: 1.0 }];
         assert!(lap.is_complete());
     }
 
@@ -519,7 +518,10 @@ mod tests {
     fn test_set_row_out_of_bounds() {
         let mut lap = LaplacianMatrix::zeros(2);
         let result = lap.set_row(5, vec![]);
-        assert!(matches!(result, Err(LaplacianError::IndexOutOfBounds { .. })));
+        assert!(matches!(
+            result,
+            Err(LaplacianError::IndexOutOfBounds { .. })
+        ));
     }
 
     #[test]
