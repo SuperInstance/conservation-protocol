@@ -3,9 +3,7 @@
 //! Demonstrates building a graph Laplacian, computing spectral properties,
 //! running gossip rounds, and checking conservation laws.
 
-use conservation_protocol::{
-    LaplacianMatrix, GossipProtocol, ViolationDetector,
-};
+use conservation_protocol::{GossipProtocol, LaplacianMatrix, ViolationDetector};
 
 fn main() {
     println!("conservation-protocol: Laplacian gossip agent messaging\n");
@@ -20,12 +18,15 @@ fn main() {
     println!("Algebraic connectivity (λ₂): {:.4}", lambda2);
 
     // Gossip protocol
-    let mut proto = GossipProtocol::new("agent-0", 0, 3, adjacency, 0.5);
+    let mut proto = GossipProtocol::new("agent-0", 0, 3, adjacency, 0.5).unwrap();
     let msgs = proto.broadcast();
     println!("Broadcast {} messages", msgs.len());
 
     // Conservation check
     let detector = ViolationDetector::new(10.0, 0.01);
     let ok = detector.check_conservation(6.0, 4.0);
-    println!("Conservation (6+4=10): {}", if ok { "OK" } else { "VIOLATED" });
+    println!(
+        "Conservation (6+4=10): {}",
+        if ok { "OK" } else { "VIOLATED" }
+    );
 }

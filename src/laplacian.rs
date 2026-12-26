@@ -15,7 +15,14 @@ pub enum LaplacianError {
     NoConvergence { iterations: usize },
     #[error("index out of bounds: {index} >= {size}")]
     IndexOutOfBounds { index: usize, size: usize },
+    #[error("not a symmetric matrix with finite, sorted entries")]
+    NotSymmetric,
+    #[error("{size} nodes is more than the limit of {MAX_NODES}")]
+    TooLarge { size: usize },
 }
+
+/// The largest network the eigenvalue routines accept.
+pub const MAX_NODES: usize = 512;
 
 /// Sparse CSR-style Laplacian matrix.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,10 +71,7 @@ impl LaplacianMatrix {
     /// Get a dense row.
     pub fn get_row_dense(&self, i: usize) -> Vec<f64> {
         let mut row = vec![0.0; self.n];
-        if i >= self.n {
-            return row;
-        }
-        for entry in &self.rows[i] {
+        for entry in self.rows.get(i).into_iter().flatten() {
             if entry.col < self.n {
                 row[entry.col] = entry.value;
             }
@@ -85,7 +89,7 @@ impl LaplacianMatrix {
         }
         let mut y = vec![0.0; self.n];
         for (i, yi) in y.iter_mut().enumerate().take(self.n) {
-            for entry in &self.rows[i] {
+            for entry in self.rows.get(i).into_iter().flatten() {
                 if entry.col < self.n {
                     *yi += entry.value * x[entry.col];
                 }
@@ -99,222 +103,79 @@ impl LaplacianMatrix {
         (0..self.n).map(|i| self.get_row_dense(i)).collect()
     }
 
-    /// Compute the largest eigenvalue using power iteration.
-    /// Returns (eigenvalue, eigenvector).
-    pub fn power_iteration(
-        &self,
-        max_iterations: usize,
-        tolerance: f64,
-    ) -> Result<(f64, Vec<f64>), LaplacianError> {
+    /// The matrix in full, after checking that it is symmetric and well formed.
+    fn symmetric_dense(&self) -> Result<Vec<Vec<f64>>, LaplacianError> {
         if self.n == 0 {
             return Err(LaplacianError::EmptyMatrix);
         }
-        let mut v: Vec<f64> = (0..self.n)
-            .map(|i| (i as f64 + 1.0) % 7.0 + 1.0)
-            .collect();
-        normalize(&mut v);
-
-        for _ in 0..max_iterations {
-            let w = self.multiply(&v)?;
-            let mag = magnitude(&w);
-            if mag < tolerance {
-                break;
-            }
-            v = w;
-            normalize(&mut v);
+        if self.n > MAX_NODES {
+            return Err(LaplacianError::TooLarge { size: self.n });
         }
-        // Final Rayleigh quotient.
-        let w = self.multiply(&v)?;
-        let eigenvalue = dot(&v, &w);
-
-        Ok((eigenvalue.abs(), v))
+        let well_formed = self.rows.len() == self.n
+            && self.rows.iter().all(|r| {
+                r.iter().all(|e| e.col < self.n && e.value.is_finite())
+                    && r.windows(2).all(|w| w[0].col < w[1].col)
+            });
+        if !well_formed {
+            return Err(LaplacianError::NotSymmetric);
+        }
+        let a = self.to_dense();
+        if (0..self.n).any(|i| (0..i).any(|j| a[i][j] != a[j][i])) {
+            return Err(LaplacianError::NotSymmetric);
+        }
+        Ok(a)
     }
 
-    /// Compute the algebraic connectivity (second-smallest eigenvalue, λ₂)
-    /// using the property that for a connected graph, the Rayleigh quotient
-    /// of any vector orthogonal to (1,...,1) is bounded below by λ₂.
-    /// We use a simple iterative approach: compute multiple eigenvectors via
-    /// deflation and find the smallest nonzero eigenvalue.
+    /// All eigenvalues, smallest first, by the cyclic Jacobi method.
+    pub fn eigenvalues(&self) -> Result<Vec<f64>, LaplacianError> {
+        let (mut values, _) = jacobi(self.symmetric_dense()?)?;
+        values.sort_by(f64::total_cmp);
+        Ok(values)
+    }
+
+    /// The eigenvalue of largest magnitude and its eigenvector.
+    ///
+    /// The name is kept from 0.1.0; it is computed by the Jacobi method, so
+    /// the iteration and tolerance arguments are not used.
+    pub fn power_iteration(
+        &self,
+        _max_iterations: usize,
+        _tolerance: f64,
+    ) -> Result<(f64, Vec<f64>), LaplacianError> {
+        let (values, vectors) = jacobi(self.symmetric_dense()?)?;
+        let mut best = 0;
+        for i in 1..values.len() {
+            if values[i].abs() > values[best].abs() {
+                best = i;
+            }
+        }
+        Ok((values[best], vectors.iter().map(|row| row[best]).collect()))
+    }
+
+    /// The second-smallest eigenvalue, λ₂ (0 for a single node). The
+    /// iteration and tolerance arguments are not used.
     pub fn algebraic_connectivity(
         &self,
         _max_iterations: usize,
         _tolerance: f64,
     ) -> Result<f64, LaplacianError> {
-        if self.n == 0 {
-            return Err(LaplacianError::EmptyMatrix);
-        }
-        if self.n == 1 {
-            return Ok(0.0);
-        }
-
-        // For small matrices, compute eigenvalues directly via characteristic polynomial
-        // roots (for n <= 4) or use the trace-based approach.
-        //
-        // For a Laplacian, eigenvalues are in [0, n*max_degree].
-        // λ₁ = 0 always (connected graph).
-        // λ₂ = n / (sum over all pairs of 1/resistance_distance) -- Kirchhoff's theorem.
-        //
-        // Practical approach: for small matrices, use direct computation.
-        // For larger matrices, use inverse iteration.
-        //
-        // We use a Rayleigh quotient iteration variant:
-        // Start with a vector orthogonal to ones, then repeatedly apply L^{-1}
-        // (shifted inverse). Since we don't have a linear solver, we approximate.
-        //
-        // Simpler approach: compute the trace of L, the trace of L², etc.
-        // trace(L) = 2 * |E| (sum of degrees)
-        // trace(L²) = sum of (row i of L) dot (row i of L)
-        //
-        // For n <= 3, we can compute eigenvalues analytically.
-        // For general n, we use the following iterative scheme:
-        // Apply L repeatedly to a random vector orthogonal to ones, and the
-        // Rayleigh quotient converges to the largest eigenvalue. But we want λ₂.
-        //
-        // Key insight: power iteration on L converges to λ_max.
-        // We want λ₂ = smallest nonzero eigenvalue.
-        // Use the shift: (L + σI) power iteration with deflation.
-        // Or: compute all eigenvalues for small n.
-
-        if self.n <= 8 {
-            return self._algebraic_connectivity_direct();
-        }
-        self._algebraic_connectivity_iterative()
-    }
-
-    /// Direct computation for small matrices using Jacobi eigenvalue algorithm.
-    #[allow(clippy::needless_range_loop)]
-    fn _algebraic_connectivity_direct(&self) -> Result<f64, LaplacianError> {
-        let mut a = self.to_dense();
-        let n = self.n;
-
-        // Jacobi eigenvalue algorithm: repeatedly apply Givens rotations
-        // to zero off-diagonal elements.
-        for _ in 0..100 * n * n {
-            // Find the largest off-diagonal element.
-            let mut max_val = 0.0f64;
-            let mut p = 0;
-            let mut q = 1;
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    if a[i][j].abs() > max_val {
-                        max_val = a[i][j].abs();
-                        p = i;
-                        q = j;
-                    }
-                }
-            }
-            if max_val < 1e-14 {
-                break;
-            }
-
-            // Compute rotation angle.
-            let app = a[p][p];
-            let aqq = a[q][q];
-            let apq = a[p][q];
-
-            let theta = if (app - aqq).abs() < 1e-30 {
-                std::f64::consts::FRAC_PI_4
-            } else {
-                0.5 * (2.0 * apq / (app - aqq)).atan()
-            };
-
-            let c = theta.cos();
-            let s = theta.sin();
-
-            // Apply rotation.
-            for i in 0..n {
-                if i != p && i != q {
-                    let aip = a[i][p];
-                    let aiq = a[i][q];
-                    a[i][p] = c * aip + s * aiq;
-                    a[p][i] = a[i][p];
-                    a[i][q] = -s * aip + c * aiq;
-                    a[q][i] = a[i][q];
-                }
-            }
-            let new_pp = c * c * app + 2.0 * s * c * apq + s * s * aqq;
-            let new_qq = s * s * app - 2.0 * s * c * apq + c * c * aqq;
-            a[p][p] = new_pp;
-            a[q][q] = new_qq;
-            a[p][q] = 0.0;
-            a[q][p] = 0.0;
-        }
-
-        // Extract eigenvalues from diagonal.
-        let mut eigenvalues: Vec<f64> = (0..n).map(|i| a[i][i]).collect();
-        eigenvalues.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        // λ₂ is the second smallest (index 1 after sorting).
-        // For a connected graph, eigenvalues[0] ≈ 0.
-        if eigenvalues.len() >= 2 {
-            Ok(eigenvalues[1].max(0.0))
+        let values = self.eigenvalues()?;
+        let second = values.get(1).copied().unwrap_or(0.0);
+        // Rounding noise around zero is zero.
+        let scale = values.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+        Ok(if second.abs() < 1e-10 * scale {
+            0.0
         } else {
-            Ok(0.0)
-        }
-    }
-
-    /// Iterative approach for larger matrices.
-    fn _algebraic_connectivity_iterative(&self) -> Result<f64, LaplacianError> {
-        let n = self.n;
-        let ones: Vec<f64> = vec![1.0 / (n as f64).sqrt(); n];
-
-        // Use shifted inverse iteration with the Laplacian.
-        // Since we can't invert L easily, we use a different approach:
-        // Apply L to vectors orthogonal to ones. The Rayleigh quotient
-        // of the result converges to λ_max. To get λ₂, we use the fact that
-        // λ₂ = min_{x⊥1} (x^T L x) / (x^T x).
-        //
-        // We approximate by computing the Rayleigh quotient for several
-        // random vectors orthogonal to ones and taking the minimum.
-
-        let num_trials = 20;
-        let mut min_rq = f64::MAX;
-
-        for trial in 0..num_trials {
-            let mut v: Vec<f64> = (0..n)
-                .map(|i| ((i as f64 * (trial as f64 + 1.7) + 0.3) % 7.0) + 0.1)
-                .collect();
-            deflate(&mut v, &ones);
-            let mag = magnitude(&v);
-            if mag < 1e-12 {
-                continue;
-            }
-            normalize(&mut v);
-
-            // A few iterations of steepest descent for Rayleigh quotient minimization.
-            for _ in 0..100 {
-                let lv = self.multiply(&v)?;
-                let rq = dot(&v, &lv);
-
-                // Gradient of Rayleigh quotient: 2*(Lv - rq*v)
-                let mut grad = lv.clone();
-                for i in 0..n {
-                    grad[i] -= rq * v[i];
-                }
-                deflate(&mut grad, &ones);
-
-                // Step in the negative gradient direction.
-                let grad_norm = magnitude(&grad);
-                if grad_norm < 1e-12 {
-                    break;
-                }
-                for i in 0..n {
-                    v[i] -= 0.5 * grad[i];
-                }
-                deflate(&mut v, &ones);
-                normalize(&mut v);
-
-                if rq < min_rq {
-                    min_rq = rq;
-                }
-            }
-        }
-
-        Ok(min_rq.max(0.0))
+            second
+        })
     }
 
     /// Compute the spectral gap: λ₂ (algebraic connectivity).
-    pub fn spectral_gap(&self, max_iterations: usize, tolerance: f64) -> Result<f64, LaplacianError> {
+    pub fn spectral_gap(
+        &self,
+        max_iterations: usize,
+        tolerance: f64,
+    ) -> Result<f64, LaplacianError> {
         self.algebraic_connectivity(max_iterations, tolerance)
     }
 
@@ -324,7 +185,11 @@ impl LaplacianMatrix {
     }
 
     /// Set a row from sparse entries.
-    pub fn set_row(&mut self, row_idx: usize, entries: Vec<SparseEntry>) -> Result<(), LaplacianError> {
+    pub fn set_row(
+        &mut self,
+        row_idx: usize,
+        entries: Vec<SparseEntry>,
+    ) -> Result<(), LaplacianError> {
         if row_idx >= self.n {
             return Err(LaplacianError::IndexOutOfBounds {
                 index: row_idx,
@@ -341,12 +206,13 @@ impl LaplacianMatrix {
         sender_id: &str,
         entries: Vec<SparseEntry>,
     ) -> Result<bool, LaplacianError> {
-        let row_idx: usize = sender_id
-            .parse::<usize>()
-            .map_err(|_| LaplacianError::DimensionMismatch {
-                expected: self.n,
-                got: 0,
-            })?;
+        let row_idx: usize =
+            sender_id
+                .parse::<usize>()
+                .map_err(|_| LaplacianError::DimensionMismatch {
+                    expected: self.n,
+                    got: 0,
+                })?;
         if row_idx >= self.n {
             return Err(LaplacianError::IndexOutOfBounds {
                 index: row_idx,
@@ -366,8 +232,10 @@ impl LaplacianMatrix {
     pub fn degrees(&self) -> Vec<f64> {
         (0..self.n)
             .map(|i| {
-                self.rows[i]
-                    .iter()
+                self.rows
+                    .get(i)
+                    .into_iter()
+                    .flatten()
                     .find(|e| e.col == i)
                     .map(|e| e.value)
                     .unwrap_or(0.0)
@@ -376,28 +244,48 @@ impl LaplacianMatrix {
     }
 }
 
-fn normalize(v: &mut [f64]) {
-    let mag = magnitude(v);
-    if mag > 1e-15 {
-        for x in v.iter_mut() {
-            *x /= mag;
+type Matrix = Vec<Vec<f64>>;
+
+/// Eigenvalues and eigenvectors (columns) of a symmetric matrix.
+#[allow(clippy::needless_range_loop)]
+fn jacobi(mut a: Matrix) -> Result<(Vec<f64>, Matrix), LaplacianError> {
+    const SWEEPS: usize = 60;
+    let n = a.len();
+    let mut v: Matrix = (0..n)
+        .map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect())
+        .collect();
+    let norm: f64 = a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt();
+    let small = 1e-14 * norm;
+
+    for _ in 0..SWEEPS {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() <= small {
+                    continue;
+                }
+                rotated = true;
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                for row in a.iter_mut().chain(v.iter_mut()) {
+                    let (x, y) = (row[p], row[q]);
+                    row[p] = c * x - s * y;
+                    row[q] = s * x + c * y;
+                }
+                for k in 0..n {
+                    let (x, y) = (a[p][k], a[q][k]);
+                    a[p][k] = c * x - s * y;
+                    a[q][k] = s * x + c * y;
+                }
+            }
+        }
+        if !rotated {
+            return Ok(((0..n).map(|i| a[i][i]).collect(), v));
         }
     }
-}
-
-fn magnitude(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
-fn deflate(v: &mut [f64], direction: &[f64]) {
-    let projection = dot(v, direction);
-    for i in 0..v.len() {
-        v[i] -= projection * direction[i];
-    }
+    Err(LaplacianError::NoConvergence { iterations: SWEEPS })
 }
 
 #[cfg(test)]
@@ -442,7 +330,10 @@ mod tests {
     fn test_multiply_dimension_mismatch() {
         let lap = LaplacianMatrix::zeros(3);
         let result = lap.multiply(&[1.0, 2.0]);
-        assert!(matches!(result, Err(LaplacianError::DimensionMismatch { .. })));
+        assert!(matches!(
+            result,
+            Err(LaplacianError::DimensionMismatch { .. })
+        ));
     }
 
     #[test]
@@ -470,12 +361,7 @@ mod tests {
 
     #[test]
     fn test_spectral_gap_complete_graph() {
-        let adjacency = vec![
-            vec![1, 2, 3],
-            vec![0, 2, 3],
-            vec![0, 1, 3],
-            vec![0, 1, 2],
-        ];
+        let adjacency = vec![vec![1, 2, 3], vec![0, 2, 3], vec![0, 1, 3], vec![0, 1, 2]];
         let lap = LaplacianMatrix::from_adjacency(&adjacency);
         let gap = lap.spectral_gap(500, 1e-12).unwrap();
         assert!(
@@ -503,15 +389,9 @@ mod tests {
     fn test_is_complete() {
         let mut lap = LaplacianMatrix::zeros(2);
         assert!(!lap.is_complete());
-        lap.rows[0] = vec![SparseEntry {
-            col: 0,
-            value: 1.0,
-        }];
+        lap.rows[0] = vec![SparseEntry { col: 0, value: 1.0 }];
         assert!(!lap.is_complete());
-        lap.rows[1] = vec![SparseEntry {
-            col: 1,
-            value: 1.0,
-        }];
+        lap.rows[1] = vec![SparseEntry { col: 1, value: 1.0 }];
         assert!(lap.is_complete());
     }
 
@@ -519,7 +399,10 @@ mod tests {
     fn test_set_row_out_of_bounds() {
         let mut lap = LaplacianMatrix::zeros(2);
         let result = lap.set_row(5, vec![]);
-        assert!(matches!(result, Err(LaplacianError::IndexOutOfBounds { .. })));
+        assert!(matches!(
+            result,
+            Err(LaplacianError::IndexOutOfBounds { .. })
+        ));
     }
 
     #[test]

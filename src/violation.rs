@@ -1,6 +1,6 @@
 //! Violation detection: γ + η ≠ C, harmonic correction via negative eigenvalues.
 
-use crate::laplacian::LaplacianMatrix;
+use crate::laplacian::{LaplacianError, LaplacianMatrix};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -78,7 +78,7 @@ impl ViolationDetector {
         agents: Vec<String>,
     ) -> Result<(), ViolationError> {
         let deviation = self.deviation(gamma, eta);
-        if deviation.abs() > self.tolerance {
+        if !self.check_conservation(gamma, eta) {
             let violation = Violation {
                 gamma,
                 eta,
@@ -117,8 +117,8 @@ impl ViolationDetector {
         (gamma - gamma_correction, eta - eta_correction)
     }
 
-    /// Apply harmonic correction to a Laplacian matrix by rescaling off-diagonal entries.
-    /// This propagates the correction as negative eigenvalue perturbation.
+    /// Add `correction / n` to each diagonal entry. The result no longer has
+    /// zero row sums. Returns the rows that had a diagonal entry.
     pub fn propagate_correction(
         &self,
         laplacian: &mut LaplacianMatrix,
@@ -126,8 +126,7 @@ impl ViolationDetector {
     ) -> Vec<usize> {
         let n = laplacian.nrows();
         let mut corrected_rows = Vec::new();
-        for i in 0..n {
-            let row = &mut laplacian.rows[i];
+        for (i, row) in laplacian.rows.iter_mut().enumerate() {
             // Find diagonal entry and apply correction.
             for entry in row.iter_mut() {
                 if entry.col == i {
@@ -144,37 +143,17 @@ impl ViolationDetector {
         corrected_rows
     }
 
-    /// Check for negative eigenvalues in the Laplacian (indicates structural violation).
-    /// A proper Laplacian is positive semidefinite; negative eigenvalues signal problems.
+    /// The eigenvalues below `-tolerance`. A graph Laplacian has none. A
+    /// matrix that cannot be checked is an error. `max_iterations` is not used.
     pub fn detect_negative_eigenvalues(
         &self,
         laplacian: &LaplacianMatrix,
-        max_iterations: usize,
-    ) -> Vec<f64> {
-        let n = laplacian.nrows();
-        if n == 0 {
-            return Vec::new();
-        }
-
-        // Use power iteration to find the most negative eigenvalue.
-        // We compute L - shift*I with shift = largest_eigenvalue, then power iterate.
-        let (_largest_eval, _) = laplacian
-            .power_iteration(max_iterations, 1e-10)
-            .unwrap_or((0.0, vec![]));
-
-        // The eigenvalues of L are in [0, largest_eval].
-        // For a proper Laplacian, there should be no negative eigenvalues.
-        // We check by looking at the diagonal entries: if any diagonal < 0, there's a problem.
-        let mut negatives = Vec::new();
-        for i in 0..n {
-            let row_dense = laplacian.get_row_dense(i);
-            let diag = row_dense.get(i).copied().unwrap_or(0.0);
-            if diag < -self.tolerance {
-                negatives.push(diag);
-            }
-        }
-
-        negatives
+        _max_iterations: usize,
+    ) -> Result<Vec<f64>, LaplacianError> {
+        let floor = -self.tolerance.abs().max(1e-9);
+        let mut values = laplacian.eigenvalues()?;
+        values.retain(|&v| v < floor);
+        Ok(values)
     }
 
     /// Full violation check: conservation + negative eigenvalues.
@@ -185,10 +164,10 @@ impl ViolationDetector {
         laplacian: &LaplacianMatrix,
         agents: Vec<String>,
         max_iterations: usize,
-    ) -> ViolationReport {
+    ) -> Result<ViolationReport, LaplacianError> {
         let conservation_ok = self.check_conservation(gamma, eta);
         let deviation = self.deviation(gamma, eta);
-        let negative_eigenvalues = self.detect_negative_eigenvalues(laplacian, max_iterations);
+        let negative_eigenvalues = self.detect_negative_eigenvalues(laplacian, max_iterations)?;
 
         let conservation_violation = if !conservation_ok {
             let _ = self.detect(gamma, eta, 0.0, agents.clone());
@@ -222,7 +201,7 @@ impl ViolationDetector {
             (gamma, eta)
         };
 
-        ViolationReport {
+        Ok(ViolationReport {
             conservation_ok,
             deviation,
             negative_eigenvalues,
@@ -230,7 +209,7 @@ impl ViolationDetector {
             eigenvalue_violations,
             corrected_gamma,
             corrected_eta,
-        }
+        })
     }
 
     /// Get the number of violations detected.
@@ -351,7 +330,9 @@ mod tests {
         let adjacency = vec![vec![1], vec![0]];
         let laplacian = LaplacianMatrix::from_adjacency(&adjacency);
         let detector = ViolationDetector::new(1.0, 0.01);
-        let neg = detector.detect_negative_eigenvalues(&laplacian, 100);
+        let neg = detector
+            .detect_negative_eigenvalues(&laplacian, 100)
+            .unwrap();
         assert!(neg.is_empty());
     }
 
@@ -360,7 +341,9 @@ mod tests {
         let adjacency = vec![vec![1], vec![0]];
         let laplacian = LaplacianMatrix::from_adjacency(&adjacency);
         let mut detector = ViolationDetector::new(10.0, 0.01);
-        let report = detector.full_check(6.0, 4.0, &laplacian, vec![], 100);
+        let report = detector
+            .full_check(6.0, 4.0, &laplacian, vec![], 100)
+            .unwrap();
         assert!(report.conservation_ok);
         assert!(!report.has_violations());
     }
@@ -370,7 +353,9 @@ mod tests {
         let adjacency = vec![vec![1], vec![0]];
         let laplacian = LaplacianMatrix::from_adjacency(&adjacency);
         let mut detector = ViolationDetector::new(10.0, 0.01);
-        let report = detector.full_check(6.0, 3.0, &laplacian, vec!["agent-0".into()], 100);
+        let report = detector
+            .full_check(6.0, 3.0, &laplacian, vec!["agent-0".into()], 100)
+            .unwrap();
         assert!(!report.conservation_ok);
         assert!(report.has_violations());
         assert!(report.conservation_violation.is_some());
